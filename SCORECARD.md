@@ -18,7 +18,7 @@
 - **budget_cap_usd**: `0.25`
 
 ## Gate 1: 评分函数与 SOTA 摸底（目标 = `Rank #paidPlaces`，非 baseline）
-- **scoring_formula**: `judge (program/v1) — TODO: fill exact formula from rules`
+- **scoring_formula**: `judge (program/v1) blind_swiss: dossier collage (cover first, 60%+) + source/function outline, pairwise Swiss rounds; rank #50 is the paid line`
 - **tie_break**: `none`
 - **judge_visibility**: `blind_swiss`
 - **leader_1_score**: `BLIND_WITHHELD`
@@ -30,18 +30,18 @@
 - **gate1_fingerprint**: `fa1da228734a02b9`
 
 ## Gate 2: 本地评测与消融记录
-- **local_eval_cmd**: `TODO`
-- **our_local_score**: `TODO`
-- **gap_to_paid_line**: `TODO`
+- **local_eval_cmd**: `node test.mjs`
+- **our_local_score**: `57/57 headless tests PASS (visual track, no numeric grade-local)`
+- **gap_to_paid_line**: `BLIND_WITHHELD: paid line not observable pre-submission; competitiveness judged on dossier vs prior series finals`
 - **token_cost_usd**: `0.00`
 
 | Round | Hypothesis / Change | Local Score | Gap to `#paidPlaces` | Token Cost ($) | Keep? |
 |---|---|---:|---:|---:|---|
-| v1 | `TODO` | `TODO` | `TODO` | `0.00` | `TODO` |
+| v1 | three fog-bound harbour mazes, brass key + lighthouse gate, inking chart, timed & counted run | 57/57 tests PASS | BLIND_WITHHELD | 0.00 | yes |
 
 ## Gate 3: 终审签批（pre-review → 总包 → final preflight）
-- **submission_commit**: `TODO`
+- **submission_commit**: `5582c87`
 - **review_round**: `1`
-- **dead_ui_and_exploit_tested**: `TODO`
+- **dead_ui_and_exploit_tested**: `true`
 - **manager_verdict**: `PENDING`
 - **manager_notes**: `TODO`
