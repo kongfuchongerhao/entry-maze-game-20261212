@@ -40,7 +40,9 @@
 | v1 | three fog-bound harbour mazes, brass key + lighthouse gate, inking chart, timed & counted run | 57/57 tests PASS | BLIND_WITHHELD | 0.00 | yes |
 
 ## Gate 3: 终审签批（pre-review → 总包 → final preflight）
-- **submission_commit**: `d95649a`
+- **submission_commit**: `b3a7d06`
+- **opens_at_cst**: `2026-12-12 20:00 CST`
+- **build_session_start_cst**: `2026-12-12 20:02 CST`
 - **review_round**: `2`
 - **dead_ui_and_exploit_tested**: `true`
 - **manager_verdict**: `PENDING`
