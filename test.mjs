@@ -1,200 +1,207 @@
-// Headless rule tests for The Lantern Keeper's Maze. Pure Node, no browser:
-// world.js and maze.js are DOM-free, so the full game loop — generation,
-// movement, key/gate, oil, wraiths, hints, buttons, scoring — is driven
-// here exactly as input.js drives it. Run: node test.mjs
+// Headless tests: engine rules, adversarial cases, and a click on every
+// button in every phase (the exact hit boxes the renderer draws).
 
-import { generateMaze, findPath, distanceField, canMove } from './game/src/maze.js';
-import {
-  createRun, startRun, update, loadLevel, nextLevel, useHint, togglePause,
-  restartLevel, clickToWalk, setHeldDir, exploredFraction, lightRadiusCells,
-  gradeFor, formatTime, PHASES,
-} from './game/src/world.js';
-import { buttonsFor } from './game/src/hud.js';
-import { pressButton } from './game/src/input.js';
-import { LEVELS } from './game/src/config.js';
+import { newGame, loadLevel, move, tick, useHint, chartPct, fogRadius,
+  fmtTime, LEVELS, HINT_COST, OIL_BONUS } from './game/src/engine.js';
+import { generateMaze, bfsDistances, bfsPath, neighbours } from './game/src/maze.js';
+import { createUi, buttonsFor, clickUi, keyUi } from './game/src/ui.js';
 
-let pass = 0, fail = 0;
-function check(name, cond) {
-  if (cond) { pass++; console.log(`  ok ${name}`); }
-  else { fail++; console.log(`FAIL ${name}`); }
+let passed = 0, failed = 0;
+function ok(cond, name) {
+  if (cond) { passed++; console.log(`  ok ${name}`); }
+  else { failed++; console.log(`  FAIL ${name}`); }
 }
-function tick(state, seconds) {
-  const steps = Math.ceil(seconds / (1 / 60));
-  for (let i = 0; i < steps; i++) update(state, 1 / 60);
-}
-// Walk the keeper cell-to-cell through real movement until he arrives.
-function walkTo(state, tx, ty, maxSeconds = 120) {
-  let t = 0;
-  while ((state.keeper.cx !== tx || state.keeper.cy !== ty || state.keeper.moving) && t < maxSeconds) {
-    if (!state.keeper.moving && state.phase === PHASES.PLAY) {
-      if (!clickToWalk(state, tx, ty)) break;
-    }
-    update(state, 1 / 60);
-    t += 1 / 60;
-    if (state.phase !== PHASES.PLAY) break;
+
+function walkTo(g, target) {
+  const path = bfsPath(g.maze, g.player, target);
+  const cols = g.maze.cols;
+  let last = 'moved';
+  for (let k = 1; k < path.length; k++) {
+    const dx = (path[k] % cols) - (path[k - 1] % cols);
+    const dy = ((path[k] / cols) | 0) - ((path[k - 1] / cols) | 0);
+    last = move(g, dy < 0 ? 0 : dx > 0 ? 1 : dy > 0 ? 2 : 3);
   }
-  return state.keeper.cx === tx && state.keeper.cy === ty;
+  return last;
 }
 
-// --- generation: every harbour, many seeds, always solvable -------------
-for (const spec of LEVELS) {
-  let solvable = true, loops = false;
-  for (let seed = 1; seed <= 40; seed++) {
-    const maze = generateMaze(spec.cols, spec.rows, seed * 131);
-    const dist = distanceField(maze, 0, spec.rows - 1);
-    if ([...dist].some((d) => d === -1)) solvable = false;
-    let openings = 0;
-    for (const c of maze.cells) openings += Object.values(c.walls).filter((w) => !w).length;
-    if (openings / 2 > spec.cols * spec.rows - 1) loops = true; // braided: more than a tree
+function snapshot(ui) {
+  const g = ui.game;
+  return JSON.stringify({
+    phase: ui.phase, status: g.status, paused: g.paused, level: g.level,
+    steps: g.totalSteps, time: Math.round(g.timeLeft), message: g.message,
+    hasKey: g.hasKey, score: g.score, seed: g.seed, hints: g.hintsUsed,
+  });
+}
+
+// --- Maze generation -------------------------------------------------------
+for (const [i, cfg] of LEVELS.entries()) {
+  const maze = generateMaze(cfg.cols, cfg.rows, 4242 + i);
+  const dist = bfsDistances(maze, 0);
+  ok(dist.every((d) => d >= 0), `watch ${i + 1} maze fully connected`);
+  const again = generateMaze(cfg.cols, cfg.rows, 4242 + i);
+  ok(JSON.stringify(again.walls) === JSON.stringify(maze.walls),
+    `watch ${i + 1} maze deterministic per seed`);
+}
+ok(LEVELS[0].cols < LEVELS[1].cols && LEVELS[1].cols < LEVELS[2].cols,
+  'three mazes grow in size');
+ok(LEVELS[0].fog > LEVELS[2].fog, 'fog thickens on later watches');
+
+// --- Core rules ------------------------------------------------------------
+{
+  const g = newGame();
+  ok(g.status === 'playing' && !g.hasKey, 'new game starts keyless');
+  ok(g.key !== g.gate && g.key !== g.player, 'key placed away from start and gate');
+  // Wall collision: find a walled direction and ram it.
+  const walled = [0, 1, 2, 3].find((d) => g.maze.walls[g.player] & [1, 2, 4, 8][d]);
+  const before = g.player;
+  ok(move(g, walled) === 'blocked' && g.player === before, 'wall collision blocks movement');
+  ok(g.steps === 0, 'blocked move costs no step');
+}
+{
+  const g = newGame();
+  // Gate refuses the keyless: stand beside it and try to enter.
+  const beside = neighbours(g.maze, g.gate)[0];
+  g.player = beside;
+  const cols = g.maze.cols;
+  const dx = (g.gate % cols) - (beside % cols);
+  const dy = ((g.gate / cols) | 0) - ((beside / cols) | 0);
+  const dir = dy < 0 ? 0 : dx > 0 ? 1 : dy > 0 ? 2 : 3;
+  ok(move(g, dir) === 'locked' && g.player === beside, 'gate locked without brass key');
+  g.hasKey = true; g.keyTaken = true;
+  ok(move(g, dir) === 'gate' && g.status === 'level-clear', 'key opens the gate');
+  ok(g.score > 0 && g.cleared.length === 1, 'clearing a watch scores');
+}
+{
+  const g = newGame();
+  const pct0 = chartPct(g);
+  ok(walkTo(g, g.key) === 'key' && g.hasKey, 'walking to the key picks it up');
+  ok(chartPct(g) > pct0, 'chart inks in as you explore');
+  ok(walkTo(g, g.gate) === 'gate', 'key carrier reaches the gate');
+}
+{
+  const g = newGame();
+  const lamp = [...g.lamps][0];
+  g.timeLeft = 50;
+  const ev = walkTo(g, lamp);
+  ok(ev === 'oil' || g.timeLeft > 50, 'oil flask buys lamp time');
+  ok(!g.lamps.has(lamp), 'oil flask consumed once');
+  ok(OIL_BONUS > 0, 'oil bonus is positive');
+}
+{
+  const g = newGame();
+  const t0 = g.timeLeft;
+  ok(useHint(g) && g.timeLeft === t0 - HINT_COST, 'hint costs lamp oil');
+  ok(g.hintPath.length > 1 && g.hintPath[g.hintPath.length - 1] === g.key,
+    'hint routes to the key before pickup');
+  walkTo(g, g.key);
+  useHint(g);
+  ok(g.hintPath[g.hintPath.length - 1] === g.gate, 'hint routes to the gate with key');
+  g.timeLeft = HINT_COST;
+  ok(!useHint(g), 'hint refused when oil too low');
+}
+{
+  const g = newGame();
+  tick(g, g.cfg.time + 5);
+  ok(g.status === 'failed' && g.timeLeft === 0, 'lamp dies when oil runs out');
+  ok(move(g, 0) === 'ignored', 'no movement after failure');
+}
+{
+  const g = newGame();
+  g.paused = true;
+  const t0 = g.timeLeft;
+  tick(g, 10);
+  ok(g.timeLeft === t0, 'pause freezes the oil timer');
+  ok(move(g, 1) === 'ignored', 'no movement while paused');
+  ok(!useHint(g), 'no hint while paused');
+}
+{
+  const g = newGame();
+  const r0 = fogRadius(g);
+  g.timeLeft = g.cfg.time * 0.1;
+  ok(fogRadius(g) < r0, 'lantern light shrinks as oil dies');
+  ok(fmtTime(65) === '1:05' && fmtTime(9) === '0:09' && fmtTime(0) === '0:00',
+    'clock formats mm:ss');
+}
+{
+  // Full playthrough: all three watches, in order, to completion.
+  const g = newGame();
+  for (let lv = 0; lv < 3; lv++) {
+    walkTo(g, g.key);
+    const ev = walkTo(g, g.gate);
+    ok(ev === 'gate', `watch ${lv + 1} cleared by walking`);
+    if (lv < 2) loadLevel(g, lv + 1);
   }
-  check(`${spec.name}: 40 seeds fully connected`, solvable);
-  check(`${spec.name}: braiding creates loops`, loops);
-}
-{
-  const maze = generateMaze(19, 13, 42);
-  const path = findPath(maze, 0, 12, 18, 0);
-  check('A* finds a start-to-corner path', Array.isArray(path) && path.length > 20);
-  let legal = true;
-  for (let i = 1; i < path.length; i++) {
-    const dx = path[i].x - path[i - 1].x, dy = path[i].y - path[i - 1].y;
-    const dir = dx === 1 ? 'e' : dx === -1 ? 'w' : dy === 1 ? 's' : 'n';
-    if (Math.abs(dx) + Math.abs(dy) !== 1 || !canMove(maze, path[i - 1].x, path[i - 1].y, dir)) legal = false;
-  }
-  check('A* path never crosses a wall', legal);
-  check('A* refuses out-of-bounds goal', findPath(maze, 0, 12, 99, 99) === null);
-  const a = generateMaze(15, 11, 7), b = generateMaze(15, 11, 7);
-  check('same seed builds the same maze', JSON.stringify(a.cells) === JSON.stringify(b.cells));
+  ok(g.status === 'complete' && g.cleared.length === 3, 'all three watches complete the night');
+  ok(g.score > 1000, 'full night scores well');
 }
 
-// --- a full honest run through all three harbours ------------------------
-{
-  const s = createRun(20261212);
-  check('run opens on the title phase', s.phase === PHASES.TITLE);
-  startRun(s);
-  check('start enters play at harbour I', s.phase === PHASES.PLAY && s.levelIndex === 0);
-  const explored0 = exploredFraction(s);
-  check('chart starts nearly blank', explored0 > 0 && explored0 < 0.15);
-
-  // Gate refuses without the key.
-  s.wraiths = [];
-  walkTo(s, s.exit.x, s.exit.y);
-  check('locked gate does not finish the harbour', s.phase === PHASES.PLAY && !s.keeper.hasKey);
-  check('locked gate explains itself', /chained/.test(s.message));
-
-  // Key, then gate.
-  walkTo(s, s.key.x, s.key.y);
-  check('walking over the key picks it up', s.keeper.hasKey && s.key.taken);
-  check('chart filled in as we walked', exploredFraction(s) > explored0 + 0.2);
-  check('steps were counted', s.totalSteps > 30);
-  walkTo(s, s.exit.x, s.exit.y);
-  check('key + gate clears harbour I', s.phase === PHASES.LEVEL_DONE && s.levelResults.length === 1);
-  check('harbour score banked', s.score > 500);
-  check('next harbour loads', nextLevel(s) && s.levelIndex === 1 && s.phase === PHASES.PLAY);
-
-  for (let lvl = 1; lvl < 3; lvl++) {
-    s.wraiths = [];
-    walkTo(s, s.key.x, s.key.y);
-    walkTo(s, s.exit.x, s.exit.y);
-    if (lvl < 2) nextLevel(s);
-  }
-  check('third gate wins the run', s.phase === PHASES.WON && s.levelResults.length === 3);
-  check('final score positive after step tax', s.score > 0);
-  check('grade is awarded', typeof gradeFor(s) === 'string' && gradeFor(s).length > 3);
-}
-
-// --- oil, light, wraiths, hints: the pressure systems --------------------
-{
-  const s = createRun(99);
-  startRun(s);
-  s.wraiths = [];
-  const lightFull = lightRadiusCells(s);
-  tick(s, 20);
-  check('oil drains over time', s.keeper.oil < 100);
-  check('light shrinks as oil falls', lightRadiusCells(s) < lightFull);
-  s.keeper.oil = 10;
-  const flask = s.oils[0];
-  walkTo(s, flask.x, flask.y);
-  check('oil flask refills the lamp', flask.taken && s.keeper.oil > 30);
-  s.keeper.oil = 0.01;
-  tick(s, 5);
-  check('oil never goes negative', s.keeper.oil === 0);
-  check('dead lamp still sees past your boots', lightRadiusCells(s) >= 1.6);
-}
-{
-  const s = createRun(7);
-  startRun(s);
-  const w = s.wraiths[0];
-  const before = s.totalTime;
-  w.px = s.keeper.px; w.py = s.keeper.py; w.tx = w.px; w.ty = w.py; w.cx = s.keeper.cx; w.cy = s.keeper.cy;
-  update(s, 1 / 60);
-  check('wraith touch adds the time penalty', s.totalTime >= before + 6);
-  check('wraith touch grants brief safety', s.keeper.invulnT > 0);
-  const t2 = s.totalTime;
-  w.px = s.keeper.px; w.py = s.keeper.py; w.tx = w.px; w.ty = w.py;
-  update(s, 1 / 60);
-  check('no double penalty while blinking safe', s.totalTime < t2 + 1);
-}
-{
-  const s = createRun(11);
-  startRun(s);
-  const t0 = s.totalTime;
-  check('hint draws a path', useHint(s) && Array.isArray(s.hintPath) && s.hintPath.length > 2);
-  check('hint costs 8 seconds', s.totalTime === t0 + 8);
-  useHint(s); useHint(s);
-  check('fourth hint refused (3 per run)', !useHint(s) && s.hintsLeft === 0);
-}
-
-// --- adversarial: wall-hugging, spam, state abuse ------------------------
-{
-  const s = createRun(5);
-  startRun(s);
-  s.wraiths = [];
-  // Hold into a wall for 5 seconds: no clipping, no phantom steps.
-  const wallDir = ['n', 'e', 's', 'w'].find((d) => !canMove(s.maze, s.keeper.cx, s.keeper.cy, d));
-  setHeldDir(s, wallDir);
-  tick(s, 5);
-  check('holding into a wall never clips through', s.keeper.cx === s.start.x && s.keeper.cy === s.start.y);
-  check('wall-hugging counts no steps', s.totalSteps === 0);
-  setHeldDir(s, null);
-  // Click spam to unreachable / same cell.
-  check('clicking own cell is a no-op', clickToWalk(s, s.keeper.cx, s.keeper.cy) === false);
-  check('clicking outside the maze is a no-op', clickToWalk(s, -3, 99) === false);
-  // Pause freezes the clock.
-  togglePause(s);
-  const frozen = s.totalTime;
-  tick(s, 3);
-  check('pause freezes clock and steps', s.totalTime === frozen && s.phase === PHASES.PAUSED);
-  togglePause(s);
-  check('resume returns to play', s.phase === PHASES.PLAY);
-  // Restart spam keeps a coherent state.
-  for (let i = 0; i < 10; i++) restartLevel(s);
-  check('restart spam leaves a playable harbour', s.phase === PHASES.PLAY && s.keeper.oil === 100);
-}
-
-// --- every painted button actually does something -------------------------
-{
-  const s = createRun(3);
-  const seen = new Set();
-  const phases = [PHASES.TITLE, PHASES.HELP, PHASES.PLAY, PHASES.PAUSED, PHASES.LEVEL_DONE, PHASES.WON];
-  for (const phase of phases) {
-    s.phase = phase;
-    if (phase === PHASES.LEVEL_DONE) s.levelResults = [{ name: 'x', time: 1, steps: 1, chart: 0.5, score: 1 }];
-    for (const b of buttonsFor(s)) {
-      seen.add(b.id);
-      const probe = createRun(3);
-      probe.phase = phase;
-      probe.levelResults = s.levelResults;
-      probe.keeper.oil = 37;
-      const before = JSON.stringify([probe.phase, probe.totalTime, probe.hintsLeft, probe.levelIndex, probe.keeper.oil]);
-      const acted = pressButton(probe, b.id);
-      const after = JSON.stringify([probe.phase, probe.totalTime, probe.hintsLeft, probe.levelIndex, probe.keeper.oil]);
-      check(`button "${b.id}" in ${phase} acts`, acted && before !== after);
+// --- Buttons in every phase -------------------------------------------------
+function uiInPhase(phase) {
+  const ui = createUi();
+  if (phase === 'title') return ui;
+  if (phase === 'help') { ui.phase = 'help'; return ui; }
+  ui.phase = 'play';
+  if (phase === 'paused') ui.game.paused = true;
+  if (phase === 'level-clear') { walkTo(ui.game, ui.game.key); walkTo(ui.game, ui.game.gate); }
+  if (phase === 'failed') tick(ui.game, ui.game.cfg.time + 1);
+  if (phase === 'complete') {
+    for (let lv = 0; lv < 3; lv++) {
+      walkTo(ui.game, ui.game.key); walkTo(ui.game, ui.game.gate);
+      if (lv < 2) loadLevel(ui.game, lv + 1);
     }
   }
-  check('all eight buttons exist across phases', seen.size === 8);
+  return ui;
 }
 
-check('clock formats mm:ss', formatTime(0) === '00:00' && formatTime(75) === '01:15' && formatTime(314) === '05:14');
+const seenButtons = new Set();
+for (const phase of ['title', 'help', 'play', 'paused', 'level-clear', 'complete', 'failed']) {
+  const probe = uiInPhase(phase);
+  for (const b of buttonsFor(probe)) {
+    seenButtons.add(b.id);
+    const ui = uiInPhase(phase);
+    const before = snapshot(ui);
+    const hit = clickUi(ui, b.x + b.w / 2, b.y + b.h / 2);
+    ok(hit && snapshot(ui) !== before, `button "${b.id}" in ${phase} acts`);
+  }
+}
+ok(seenButtons.size >= 10, `button coverage across phases (${seenButtons.size} distinct)`);
 
-console.log(`\n${pass}/${pass + fail} tests PASS`);
-process.exit(fail ? 1 : 0);
+{
+  const ui = createUi();
+  ok(!clickUi(ui, 4, 4), 'clicking empty sea does nothing');
+  ok(keyUi(ui, 'Enter') && ui.phase === 'play', 'Enter starts from title');
+  const p0 = ui.game.player;
+  // Walk east or north, whichever is open, via keyboard codes.
+  const open = [1, 0, 2, 3].find((d) => !(ui.game.maze.walls[p0] & [1, 2, 4, 8][d]));
+  ok(keyUi(ui, ['ArrowUp', 'ArrowRight', 'ArrowDown', 'ArrowLeft'][open])
+    && ui.game.player !== p0, 'arrow keys walk the keeper');
+  ok(keyUi(ui, 'KeyP') && ui.game.paused, 'P pauses');
+  ok(keyUi(ui, 'KeyP') && !ui.game.paused, 'P resumes');
+  const t0 = ui.game.timeLeft;
+  ok(keyUi(ui, 'KeyH') && ui.game.timeLeft < t0, 'H buys a hint');
+}
+{
+  // Restart spam: hammering restart always leaves a playable harbour.
+  const ui = uiInPhase('play');
+  const restart = buttonsFor(ui).find((b) => b.id === 'restart');
+  let allOk = true;
+  for (let i = 0; i < 25; i++) {
+    walkTo(ui.game, ui.game.key);
+    if (!clickUi(ui, restart.x + restart.w / 2, restart.y + restart.h / 2)) allOk = false;
+    if (ui.game.status !== 'playing' || ui.game.hasKey || ui.game.level !== 0) allOk = false;
+  }
+  ok(allOk, 'restart spam leaves a playable harbour');
+}
+{
+  // Help from play pauses the fog; back resumes it.
+  const ui = uiInPhase('play');
+  const help = buttonsFor(ui).find((b) => b.id === 'help');
+  clickUi(ui, help.x + help.w / 2, help.y + help.h / 2);
+  ok(ui.phase === 'help' && ui.game.paused, 'help from play pauses the game');
+  const back = buttonsFor(ui).find((b) => b.id === 'back');
+  clickUi(ui, back.x + back.w / 2, back.y + back.h / 2);
+  ok(ui.phase === 'play' && !ui.game.paused, 'back from help resumes play');
+}
+
+console.log(`\n${passed}/${passed + failed} tests PASS`);
+process.exit(failed ? 1 : 0);

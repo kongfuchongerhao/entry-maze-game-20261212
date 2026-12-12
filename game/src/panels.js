@@ -1,125 +1,170 @@
-// Full-screen panels: title, how-to-play, pause, harbour-cleared and the
-// run-complete ledger. Painted over the live harbour so the maze, chart and
-// clock stay visible behind every decision.
+// Brass-and-parchment panels: HUD, the inking chart, buttons, and the
+// title / help / end-of-watch screens. Drawn through the gfx interface so
+// the browser canvas is the only renderer that ever runs this code.
 
-import { VIEW_W, VIEW_H, PALETTE, FONT_TITLE, FONT_UI, FONT_NUM } from './config.js';
-import { PHASES, formatTime, gradeFor } from './world.js';
+import { drawText, textWidth } from './font.js';
+import { fmtTime, chartPct, LEVELS } from './engine.js';
+import { buttonsFor, VIEW_W, VIEW_H } from './ui.js';
 
-function roundRect(ctx, x, y, w, h, r) {
-  ctx.beginPath();
-  ctx.moveTo(x + r, y);
-  ctx.arcTo(x + w, y, x + w, y + h, r);
-  ctx.arcTo(x + w, y + h, x, y + h, r);
-  ctx.arcTo(x, y + h, x, y, r);
-  ctx.arcTo(x, y, x + w, y, r);
-  ctx.closePath();
+export const INK = '#e8d9b0';
+export const BRASS = '#c9973f';
+export const AMBER = '#ffb84d';
+export const FOG = '#9fb4c0';
+export const DEEP = '#0a1622';
+
+export function drawButton(gfx, b, t) {
+  const pulse = 0.5 + 0.5 * Math.sin(t * 2.2);
+  gfx.rect(b.x, b.y, b.w, b.h, 'rgba(24,38,52,0.92)');
+  gfx.rect(b.x, b.y, b.w, 2, BRASS);
+  gfx.rect(b.x, b.y + b.h - 2, b.w, 2, 'rgba(201,151,63,0.55)');
+  gfx.rect(b.x, b.y, 2, b.h, 'rgba(201,151,63,0.55)');
+  gfx.rect(b.x + b.w - 2, b.y, 2, b.h, 'rgba(201,151,63,0.55)');
+  for (const [rx, ry] of [[b.x + 7, b.y + 7], [b.x + b.w - 7, b.y + 7],
+    [b.x + 7, b.y + b.h - 7], [b.x + b.w - 7, b.y + b.h - 7]]) {
+    gfx.circle(rx, ry, 2.2, BRASS);
+  }
+  const size = Math.min(b.h > 50 ? 24 : 20, (b.w - 20) / (b.label.length * 0.99));
+  drawText(gfx, b.label, b.x + b.w / 2, b.y + (b.h - size) / 2, size,
+    `rgba(255,214,140,${0.86 + 0.14 * pulse})`, 'center');
 }
 
-function panel(ctx, w, h) {
-  const x = (VIEW_W - w) / 2, y = (VIEW_H - h) / 2;
-  ctx.fillStyle = 'rgba(4,10,20,0.62)';
-  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
-  const g = ctx.createLinearGradient(x, y, x, y + h);
-  g.addColorStop(0, '#16293f'); g.addColorStop(1, '#0d1b2e');
-  ctx.fillStyle = g;
-  roundRect(ctx, x, y, w, h, 18); ctx.fill();
-  ctx.strokeStyle = 'rgba(232,179,75,0.75)'; ctx.lineWidth = 2;
-  roundRect(ctx, x, y, w, h, 18); ctx.stroke();
-  ctx.strokeStyle = 'rgba(150,190,220,0.3)'; ctx.lineWidth = 1;
-  roundRect(ctx, x + 7, y + 7, w - 14, h - 14, 13); ctx.stroke();
-  return { x, y, w, h };
+export function drawButtons(gfx, ui, t) {
+  for (const b of buttonsFor(ui)) drawButton(gfx, b, t);
 }
 
-function centred(ctx, text, y, font, colour) {
-  ctx.font = font; ctx.fillStyle = colour; ctx.textAlign = 'center';
-  ctx.fillText(text, VIEW_W / 2, y);
-  ctx.textAlign = 'left';
+// The keeper's chart: parchment that inks in every corridor walked.
+export function drawChart(gfx, g, x, y, w, h) {
+  gfx.rect(x - 6, y - 6, w + 12, h + 12, '#3a2c18');
+  gfx.rect(x, y, w, h, '#d9c48f');
+  gfx.rect(x, y, w, h, 'rgba(120,90,40,0.18)');
+  const { cols, rows, walls } = g.maze;
+  const cw = w / cols, ch = h / rows;
+  for (let cy = 0; cy < rows; cy++) for (let cx = 0; cx < cols; cx++) {
+    const i = cy * cols + cx;
+    if (!g.explored.has(i)) continue;
+    gfx.rect(x + cx * cw, y + cy * ch, cw, ch, 'rgba(146,110,58,0.35)');
+    const px = x + cx * cw, py = y + cy * ch, ink = '#4a3517';
+    if (walls[i] & 1) gfx.line(px, py, px + cw, py, 1.6, ink);
+    if (walls[i] & 8) gfx.line(px, py, px, py + ch, 1.6, ink);
+    if (walls[i] & 2) gfx.line(px + cw, py, px + cw, py + ch, 1.6, ink);
+    if (walls[i] & 4) gfx.line(px, py + ch, px + cw, py + ch, 1.6, ink);
+  }
+  const dot = (i, color, r) => gfx.circle(
+    x + ((i % cols) + 0.5) * cw, y + (((i / cols) | 0) + 0.5) * ch, r, color);
+  if (!g.keyTaken && g.explored.has(g.key)) dot(g.key, '#8a5a10', 4);
+  dot(g.gate, '#7a1f1f', 4.5);
+  dot(g.player, '#14324a', 4);
+  gfx.ring(x + ((g.player % cols) + 0.5) * cw,
+    y + (((g.player / cols) | 0) + 0.5) * ch, 7, 1.6, '#14324a');
+  drawText(gfx, `CHART ${chartPct(g)}% INKED`, x + w, y - 24, 16, FOG, 'right');
 }
 
-export function drawOverlays(ctx, state, t) {
-  if (state.phase === PHASES.TITLE) {
-    const p = panel(ctx, 720, 520);
-    centred(ctx, "THE LANTERN KEEPER'S MAZE", p.y + 72, `700 40px ${FONT_TITLE}`, PALETTE.parchment);
-    centred(ctx, 'The fog has taken the harbour lanes. Your lantern has not.', p.y + 108, `italic 18px ${FONT_TITLE}`, PALETTE.brass);
-    const lines = [
-      'Three stone harbours stand between you and the lighthouse.',
-      'In each one a brass key hides in the far lanes — the gate',
-      'at the marked WAY OUT only opens with the key in hand.',
-      '',
-      'Your chart inks itself in as you walk. Lamp oil drains with',
-      'every step, so gather the amber flasks. Fog wraiths patrol',
-      'the lanes: a touch costs 6 seconds and throws you back to',
-      'your last junction. The clock and the step counter are',
-      'always running — beat par, chart it all, keep the light alive.',
-    ];
-    lines.forEach((line, i) => centred(ctx, line, p.y + 152 + i * 27, `17px ${FONT_UI}`, '#cfdce8'));
-  } else if (state.phase === PHASES.HELP) {
-    const p = panel(ctx, 760, 560);
-    centred(ctx, 'HOW TO PLAY', p.y + 64, `700 34px ${FONT_TITLE}`, PALETTE.parchment);
-    const rows = [
-      ['Walk', 'WASD / arrow keys, or click any lane and the keeper pathfinds there'],
-      ['Goal', 'Find the brass key, then reach the lighthouse WAY OUT gate'],
-      ['Chart', 'The minimap fills in every lane you have seen; the gate is always marked'],
-      ['Lamp oil', 'Drains as you walk and shrinks your light — amber flasks refill it'],
-      ['Wraiths', 'A touch is +6s and back to your last junction; you blink safe for a breath'],
-      ['Chart Hint', 'Draws the true path for 3 seconds — costs 8s, three per run (H)'],
-      ['Pause / Restart', 'P or Esc pauses; R restarts the harbour; Enter starts / advances'],
-      ['Score', '500 a harbour + par time bonus + charted % bonus − steps + spare hints'],
-    ];
-    rows.forEach(([a, b], i) => {
-      const y = p.y + 118 + i * 52;
-      ctx.font = `700 17px ${FONT_UI}`; ctx.fillStyle = PALETTE.brass;
-      ctx.textAlign = 'right'; ctx.fillText(a, p.x + 190, y);
-      ctx.font = `16px ${FONT_UI}`; ctx.fillStyle = '#cfdce8';
-      ctx.textAlign = 'left'; ctx.fillText(b, p.x + 212, y);
-    });
-  } else if (state.phase === PHASES.PAUSED) {
-    const p = panel(ctx, 560, 380);
-    centred(ctx, 'PAUSED', p.y + 84, `700 40px ${FONT_TITLE}`, PALETTE.parchment);
-    centred(ctx, 'The fog waits. It is good at that.', p.y + 124, `italic 18px ${FONT_TITLE}`, PALETTE.brass);
-    centred(ctx, `Clock ${formatTime(state.totalTime)} · Steps ${state.totalSteps} · ${state.spec.name}`,
-      p.y + 168, `17px ${FONT_NUM}`, '#cfdce8');
-  } else if (state.phase === PHASES.LEVEL_DONE) {
-    const p = panel(ctx, 640, 440);
-    const r = state.levelResults[state.levelResults.length - 1];
-    centred(ctx, 'HARBOUR CLEARED', p.y + 76, `700 38px ${FONT_TITLE}`, PALETTE.exitGlow);
-    centred(ctx, r.name, p.y + 116, `italic 20px ${FONT_TITLE}`, PALETTE.brass);
-    const rows = [
-      ['Harbour time', formatTime(r.time)], ['Steps counted', String(r.steps)],
-      ['Chart inked', `${Math.round(r.chart * 100)}%`], ['Harbour score', String(r.score)],
-      ['Run clock', formatTime(state.totalTime)], ['Run score', String(state.score)],
-    ];
-    rows.forEach(([a, b], i) => {
-      const y = p.y + 166 + i * 36;
-      ctx.font = `16px ${FONT_UI}`; ctx.fillStyle = PALETTE.parchmentDim;
-      ctx.textAlign = 'right'; ctx.fillText(a, VIEW_W / 2 - 24, y);
-      ctx.font = `700 19px ${FONT_NUM}`; ctx.fillStyle = PALETTE.parchment;
-      ctx.textAlign = 'left'; ctx.fillText(b, VIEW_W / 2 + 24, y);
-    });
-  } else if (state.phase === PHASES.WON) {
-    const p = panel(ctx, 720, 560);
-    centred(ctx, 'THE LIGHT IS LIT', p.y + 70, `700 42px ${FONT_TITLE}`, PALETTE.lantern);
-    centred(ctx, 'All three harbours crossed — the way out, found three times.', p.y + 106, `italic 18px ${FONT_TITLE}`, PALETTE.brass);
-    const head = ['Harbour', 'Time', 'Steps', 'Chart', 'Score'];
-    const colX = [p.x + 70, p.x + 330, p.x + 430, p.x + 520, p.x + 620];
-    ctx.font = `700 14px ${FONT_UI}`; ctx.fillStyle = PALETTE.parchmentDim;
-    head.forEach((h, i) => { ctx.textAlign = i === 0 ? 'left' : 'right'; ctx.fillText(h, colX[i], p.y + 152); });
-    state.levelResults.forEach((r, i) => {
-      const y = p.y + 190 + i * 40;
-      ctx.font = `16px ${FONT_UI}`; ctx.fillStyle = '#cfdce8'; ctx.textAlign = 'left';
-      ctx.fillText(r.name, colX[0], y);
-      ctx.font = `700 17px ${FONT_NUM}`; ctx.fillStyle = PALETTE.parchment; ctx.textAlign = 'right';
-      ctx.fillText(formatTime(r.time), colX[1], y);
-      ctx.fillText(String(r.steps), colX[2], y);
-      ctx.fillText(`${Math.round(r.chart * 100)}%`, colX[3], y);
-      ctx.fillText(String(r.score), colX[4], y);
-    });
-    ctx.strokeStyle = 'rgba(232,179,75,0.6)'; ctx.lineWidth = 1.4;
-    ctx.beginPath(); ctx.moveTo(p.x + 60, p.y + 322); ctx.lineTo(p.x + p.w - 60, p.y + 322); ctx.stroke();
-    centred(ctx, `TOTAL  ${formatTime(state.totalTime)}   ·   ${state.totalSteps} steps   ·   ${state.score} points`,
-      p.y + 364, `700 23px ${FONT_NUM}`, PALETTE.parchment);
-    centred(ctx, gradeFor(state), p.y + 406, `italic 21px ${FONT_TITLE}`, PALETTE.exitGlow);
-    centred(ctx, '3 / 3 harbours · 100% of the run complete', p.y + 440, `15px ${FONT_UI}`, PALETTE.parchmentDim);
+function statLine(gfx, label, value, x, y, color = INK) {
+  drawText(gfx, label, x, y, 16, FOG);
+  drawText(gfx, value, x + 330, y, 17, color, 'right');
+}
+
+export function drawHud(gfx, ui, t) {
+  const g = ui.game;
+  const px = 896;
+  drawText(gfx, `WATCH ${g.level + 1} OF 3`, px, 66, 20, BRASS);
+  drawText(gfx, g.cfg.name, px, 92, 23, INK);
+  drawChart(gfx, g, px + 12, 140, 330, 218);
+  const sy = 392;
+  // Lamp-oil timer: a brass gauge that reddens as the light dies.
+  const frac = Math.max(0, g.timeLeft / g.cfg.time);
+  drawText(gfx, 'LAMP OIL', px, sy, 17, FOG);
+  drawText(gfx, fmtTime(g.timeLeft), px + 330, sy - 4, 26,
+    g.timeLeft < 30 ? '#ff7a5c' : AMBER, 'right');
+  gfx.rect(px, sy + 26, 330, 10, 'rgba(255,255,255,0.10)');
+  gfx.rect(px, sy + 26, 330 * frac, 10, g.timeLeft < 30 ? '#c94f30' : BRASS);
+  statLine(gfx, 'STEPS THIS WATCH', String(g.levelSteps), px, sy + 48);
+  statLine(gfx, 'SCORE', String(g.score), px, sy + 74);
+  statLine(gfx, 'BRASS KEY', g.hasKey ? 'IN HAND' : 'IN THE FOG', px, sy + 100,
+    g.hasKey ? AMBER : FOG);
+  if (g.messageT > 0 && g.message) {
+    const lines = wrap(g.message, 20);
+    lines.forEach((ln, i) =>
+      drawText(gfx, ln, px + 165, 526 + i * 22, 17, '#ffd98c', 'center'));
   }
 }
 
+export function wrap(text, max) {
+  const words = text.split(' ');
+  const lines = [];
+  let cur = '';
+  for (const w of words) {
+    if ((cur + ' ' + w).trim().length > max && cur) { lines.push(cur); cur = w; }
+    else cur = (cur + ' ' + w).trim();
+  }
+  if (cur) lines.push(cur);
+  return lines.slice(0, 3);
+}
+
+function dim(gfx, alpha = 0.62) {
+  gfx.rect(0, 0, VIEW_W, VIEW_H, `rgba(4,10,18,${alpha})`);
+}
+
+export function drawTitle(gfx, ui, t) {
+  dim(gfx, 0.34);
+  drawText(gfx, "THE LANTERN KEEPER'S", VIEW_W / 2, 128, 64, INK, 'center', 0.13);
+  drawText(gfx, 'MAZE', VIEW_W / 2, 204, 64, AMBER, 'center', 0.13);
+  drawText(gfx, 'THREE FOG-BOUND HARBOUR MAZES', VIEW_W / 2, 292, 24, FOG, 'center');
+  drawText(gfx, 'FIND THE BRASS KEY - OPEN THE LIGHTHOUSE GATE', VIEW_W / 2, 330, 22, INK, 'center');
+  drawText(gfx, 'BEFORE THE LAMP OIL BURNS OUT', VIEW_W / 2, 362, 22, INK, 'center');
+  drawText(gfx, 'ARROWS OR WASD TO WALK - H HINT - P PAUSE', VIEW_W / 2, 660, 18, FOG, 'center');
+  drawButtons(gfx, ui, t);
+}
+
+export function drawHelp(gfx, ui, t) {
+  dim(gfx, 0.78);
+  const x = 290, y = 84, w = 700, h = 470;
+  gfx.rect(x, y, w, h, 'rgba(13,26,40,0.97)');
+  gfx.rect(x, y, w, 3, BRASS);
+  drawText(gfx, 'HOW TO KEEP THE LIGHT', VIEW_W / 2, y + 30, 34, INK, 'center');
+  const lines = [
+    ['WALK', 'ARROWS / WASD, ONE QUAY STONE AT A TIME'],
+    ['THE FOG', 'YOUR LANTERN SHOWS ONLY A FEW STONES'],
+    ['THE CHART', 'EVERY CORRIDOR WALKED INKS ITSELF IN'],
+    ['BRASS KEY', 'HIDDEN IN A DEAD END, OFF THE DIRECT ROUTE'],
+    ['THE GATE', 'NORTH-EAST LIGHTHOUSE, LOCKED WITHOUT THE KEY'],
+    ['LAMP OIL', 'THE TIMER. FLASKS IN THE FOG BUY +18S'],
+    ['HINT', 'A GLOWING ROUTE ON THE CHART, COSTS 10S OIL'],
+    ['SCORE', 'SPEED AND FEW STEPS PAY. THREE WATCHES.'],
+  ];
+  lines.forEach(([k, v], i) => {
+    drawText(gfx, k, x + 48, y + 104 + i * 42, 20, AMBER);
+    drawText(gfx, v, x + 232, y + 104 + i * 42, 19, INK);
+  });
+  drawButtons(gfx, ui, t);
+}
+
+export function drawOverlay(gfx, ui, t) {
+  const g = ui.game;
+  if (ui.phase !== 'play') return;
+  if (g.paused && g.status === 'playing') {
+    dim(gfx, 0.55);
+    drawText(gfx, 'THE FOG WAITS', VIEW_W / 2, 300, 48, INK, 'center');
+    drawText(gfx, `OIL HELD AT ${fmtTime(g.timeLeft)}`, VIEW_W / 2, 366, 22, FOG, 'center');
+    drawButtons(gfx, ui, t);
+    return;
+  }
+  if (g.status === 'playing') return;
+  dim(gfx, g.status === 'complete' ? 0.58 : 0.7);
+  const head = g.status === 'complete' ? 'THE LIGHT IS LIT'
+    : g.status === 'failed' ? 'THE LAMP DIED' : 'GATE OPEN';
+  drawText(gfx, head, VIEW_W / 2, 210, 56, g.status === 'failed' ? '#ff9a7a' : AMBER, 'center');
+  drawText(gfx, g.message, VIEW_W / 2, 286, 21, INK, 'center');
+  let y = 332;
+  for (const c of g.cleared) {
+    drawText(gfx,
+      `W${c.level + 1} ${LEVELS[c.level].name} - ${c.steps} STEPS - ${fmtTime(c.timeLeft)} OIL - CHART ${c.chart}% - +${c.gained}`,
+      VIEW_W / 2, y, 18, FOG, 'center');
+    y += 34;
+  }
+  drawText(gfx, `TOTAL SCORE ${g.score} - ${g.totalSteps} STEPS - ${g.hintsUsed} HINTS`,
+    VIEW_W / 2, y + 8, 24, INK, 'center');
+  drawButtons(gfx, ui, t);
+}
+
+export { textWidth };

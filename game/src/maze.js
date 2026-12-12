@@ -1,162 +1,102 @@
-// Maze generation and pathfinding. Pure logic, no DOM: the headless tests
-// import this module directly and prove every generated maze is solvable.
-//
-// A maze is a grid of cells; each cell carries four walls (n/e/s/w). The
-// generator is a recursive backtracker, then "braided": a fraction of the
-// remaining interior walls are knocked through so the harbour has loops to
-// flee a wraith around instead of only dead ends.
+// Seeded harbour mazes: recursive-backtracker carving, a little braiding so
+// loops reward chart-reading, BFS distances for key/gate/lamp placement.
 
-export const DIRS = [
-  { key: 'n', dx: 0, dy: -1, opp: 's' },
-  { key: 'e', dx: 1, dy: 0, opp: 'w' },
-  { key: 's', dx: 0, dy: 1, opp: 'n' },
-  { key: 'w', dx: -1, dy: 0, opp: 'e' },
-];
-
-// Deterministic RNG (mulberry32) so a seed always builds the same harbour —
-// screenshots and tests rely on it.
 export function makeRng(seed) {
-  let a = (seed >>> 0) || 1;
-  return function next() {
-    a |= 0; a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  let s = (seed >>> 0) || 1;
+  return () => {
+    s ^= s << 13; s >>>= 0;
+    s ^= s >> 17;
+    s ^= s << 5; s >>>= 0;
+    return s / 4294967296;
   };
 }
 
-export function cellIndex(maze, x, y) { return y * maze.cols + x; }
-export function inBounds(maze, x, y) { return x >= 0 && y >= 0 && x < maze.cols && y < maze.rows; }
+export const DIRS = [
+  { dx: 0, dy: -1, wall: 1, opp: 4 }, // north
+  { dx: 1, dy: 0, wall: 2, opp: 8 },  // east
+  { dx: 0, dy: 1, wall: 4, opp: 1 },  // south
+  { dx: -1, dy: 0, wall: 8, opp: 2 }, // west
+];
 
-export function generateMaze(cols, rows, seed, braid = 0.14) {
+// walls[i] is a bitmask of standing walls (1=N 2=E 4=S 8=W).
+export function generateMaze(cols, rows, seed) {
   const rng = makeRng(seed);
-  const cells = [];
-  for (let y = 0; y < rows; y++) {
-    for (let x = 0; x < cols; x++) {
-      cells.push({ x, y, walls: { n: true, e: true, s: true, w: true }, seen: false });
-    }
-  }
-  const maze = { cols, rows, cells, seed };
-  const at = (x, y) => cells[y * cols + x];
-
-  // Recursive backtracker (iterative, explicit stack).
-  const stack = [at(0, rows - 1)];
-  stack[0].seen = true;
+  const walls = new Array(cols * rows).fill(15);
+  const seen = new Array(cols * rows).fill(false);
+  const stack = [0];
+  seen[0] = true;
   while (stack.length) {
     const cur = stack[stack.length - 1];
-    const options = DIRS.filter((d) => {
-      const nx = cur.x + d.dx, ny = cur.y + d.dy;
-      return inBounds(maze, nx, ny) && !at(nx, ny).seen;
-    });
-    if (!options.length) { stack.pop(); continue; }
-    const d = options[Math.floor(rng() * options.length)];
-    const nxt = at(cur.x + d.dx, cur.y + d.dy);
-    cur.walls[d.key] = false;
-    nxt.walls[d.opp] = false;
-    nxt.seen = true;
-    stack.push(nxt);
-  }
-  for (const c of cells) delete c.seen;
-
-  // Braid: open some interior walls to create loops.
-  for (const c of cells) {
+    const cx = cur % cols, cy = (cur / cols) | 0;
+    const options = [];
     for (const d of DIRS) {
-      const nx = c.x + d.dx, ny = c.y + d.dy;
-      if (!inBounds(maze, nx, ny) || !c.walls[d.key]) continue;
-      if (rng() < braid) {
-        c.walls[d.key] = false;
-        at(nx, ny).walls[d.opp] = false;
-      }
+      const nx = cx + d.dx, ny = cy + d.dy;
+      if (nx < 0 || ny < 0 || nx >= cols || ny >= rows) continue;
+      if (!seen[ny * cols + nx]) options.push({ d, n: ny * cols + nx });
     }
+    if (!options.length) { stack.pop(); continue; }
+    const { d, n } = options[(rng() * options.length) | 0];
+    walls[cur] &= ~d.wall;
+    walls[n] &= ~d.opp;
+    seen[n] = true;
+    stack.push(n);
   }
-  return maze;
+  // Braid: knock through ~12% of remaining interior walls to open loops.
+  for (let y = 0; y < rows; y++) for (let x = 0; x < cols; x++) {
+    const i = y * cols + x;
+    if (x + 1 < cols && (walls[i] & 2) && rng() < 0.12) { walls[i] &= ~2; walls[i + 1] &= ~8; }
+    if (y + 1 < rows && (walls[i] & 4) && rng() < 0.12) { walls[i] &= ~4; walls[i + cols] &= ~1; }
+  }
+  return { cols, rows, walls };
 }
 
-// Open neighbours of a cell: [{x, y, dir}] respecting walls.
-export function openNeighbours(maze, x, y) {
-  const cell = maze.cells[cellIndex(maze, x, y)];
-  const out = [];
+export function neighbours(maze, i) {
+  const { cols, rows, walls } = maze;
+  const x = i % cols, y = (i / cols) | 0, out = [];
   for (const d of DIRS) {
-    if (cell.walls[d.key]) continue;
+    if (walls[i] & d.wall) continue;
     const nx = x + d.dx, ny = y + d.dy;
-    if (inBounds(maze, nx, ny)) out.push({ x: nx, y: ny, dir: d.key });
+    if (nx < 0 || ny < 0 || nx >= cols || ny >= rows) continue;
+    out.push(ny * cols + nx);
   }
   return out;
 }
 
-export function canMove(maze, x, y, dirKey) {
-  const cell = maze.cells[cellIndex(maze, x, y)];
-  if (!cell || cell.walls[dirKey]) return false;
-  const d = DIRS.find((v) => v.key === dirKey);
-  return inBounds(maze, x + d.dx, y + d.dy);
-}
-
-// Breadth-first distances from a start cell over open passages.
-// Returns an Int32Array, -1 for unreachable.
-export function distanceField(maze, sx, sy) {
-  const dist = new Int32Array(maze.cols * maze.rows).fill(-1);
-  const queue = [[sx, sy]];
-  dist[cellIndex(maze, sx, sy)] = 0;
+export function bfsDistances(maze, from) {
+  const dist = new Array(maze.cols * maze.rows).fill(-1);
+  dist[from] = 0;
+  const queue = [from];
   for (let head = 0; head < queue.length; head++) {
-    const [x, y] = queue[head];
-    const d0 = dist[cellIndex(maze, x, y)];
-    for (const nb of openNeighbours(maze, x, y)) {
-      const i = cellIndex(maze, nb.x, nb.y);
-      if (dist[i] === -1) { dist[i] = d0 + 1; queue.push([nb.x, nb.y]); }
+    const cur = queue[head];
+    for (const n of neighbours(maze, cur)) {
+      if (dist[n] === -1) { dist[n] = dist[cur] + 1; queue.push(n); }
     }
   }
   return dist;
 }
 
-// A* shortest path from (sx,sy) to (tx,ty), inclusive of both ends,
-// or null when unreachable. Used by mouse click-to-walk and the chart hint.
-export function findPath(maze, sx, sy, tx, ty) {
-  if (!inBounds(maze, tx, ty)) return null;
-  const open = new Map();
-  const cameFrom = new Map();
-  const gScore = new Map();
-  const startKey = cellIndex(maze, sx, sy);
-  const goalKey = cellIndex(maze, tx, ty);
-  const h = (x, y) => Math.abs(x - tx) + Math.abs(y - ty);
-  open.set(startKey, h(sx, sy));
-  gScore.set(startKey, 0);
-  const pos = new Map([[startKey, [sx, sy]]]);
-  while (open.size) {
-    let curKey = -1, curF = Infinity;
-    for (const [k, f] of open) if (f < curF) { curF = f; curKey = k; }
-    if (curKey === goalKey) {
-      const path = [];
-      let k = curKey;
-      while (k !== undefined) { path.push(pos.get(k)); k = cameFrom.get(k); }
-      return path.reverse().map(([x, y]) => ({ x, y }));
-    }
-    open.delete(curKey);
-    const [cx, cy] = pos.get(curKey);
-    for (const nb of openNeighbours(maze, cx, cy)) {
-      const nk = cellIndex(maze, nb.x, nb.y);
-      const g = gScore.get(curKey) + 1;
-      if (g < (gScore.get(nk) ?? Infinity)) {
-        gScore.set(nk, g);
-        cameFrom.set(nk, curKey);
-        pos.set(nk, [nb.x, nb.y]);
-        open.set(nk, g + h(nb.x, nb.y));
+export function bfsPath(maze, from, to) {
+  if (from === to) return [from];
+  const prev = new Array(maze.cols * maze.rows).fill(-2);
+  prev[from] = -1;
+  const queue = [from];
+  for (let head = 0; head < queue.length; head++) {
+    const cur = queue[head];
+    for (const n of neighbours(maze, cur)) {
+      if (prev[n] !== -2) continue;
+      prev[n] = cur;
+      if (n === to) {
+        const path = [to];
+        let p = cur;
+        while (p !== -1) { path.push(p); p = prev[p]; }
+        return path.reverse();
       }
+      queue.push(n);
     }
   }
-  return null;
+  return [];
 }
 
-// The farthest reachable cell from a start (by true maze distance) —
-// where the lighthouse gate and the brass key like to hide.
-export function farthestCell(maze, sx, sy, exclude = new Set()) {
-  const dist = distanceField(maze, sx, sy);
-  let best = null, bestD = -1;
-  for (let y = 0; y < maze.rows; y++) {
-    for (let x = 0; x < maze.cols; x++) {
-      const i = cellIndex(maze, x, y);
-      if (exclude.has(i)) continue;
-      if (dist[i] > bestD) { bestD = dist[i]; best = { x, y, dist: dist[i] }; }
-    }
-  }
-  return best;
-}
+export const idx = (maze, x, y) => y * maze.cols + x;
+export const cellX = (maze, i) => i % maze.cols;
+export const cellY = (maze, i) => (i / maze.cols) | 0;
